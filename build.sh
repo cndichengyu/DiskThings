@@ -25,8 +25,10 @@ for ARCH in ${(z)ARCHS}; do
     -O \
     -framework SwiftUI \
     -framework AppKit \
+    -framework IOKit \
+    -framework DiskArbitration \
     -o "$BINARY" \
-    "$ROOT/Sources/DiskThings.swift"
+    "$ROOT"/Sources/*.swift
   BINARIES+=("$BINARY")
 done
 

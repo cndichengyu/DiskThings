@@ -9,9 +9,14 @@ DiskThings is a lightweight, native macOS utility for inspecting and managing ex
 ## Features
 
 - Detect external physical drives and their APFS or standard volumes.
-- Show model, capacity, bus protocol, partition scheme, block size, mount path, and write access.
+- Show vendor, model, firmware revision, serial number (masked until revealed), capacity, bus protocol, partition scheme, block size, mount path, and write access.
+- "Connection & I/O" tab: physical interconnect, transport (UAS / BOT / NVMe / SATA), USB version and negotiated link speed, VID:PID, power allocation, and PCIe link generation and width, with a hint when the link is degraded or UAS is not in use.
+- "All Properties" tab listing every raw field read (DiskArbitration, diskutil, raw S.M.A.R.T. data, partition map, APFS container, each IOKit node of the device chain, volume attributes, file-system capabilities, and the mount table), searchable, collapsible by source, and copyable; serial-number fields are masked by default.
+- Graphical dashboard: ring gauges for remaining life, spare capacity (with threshold tick), unsafe-shutdown ratio, and controller busy ratio; temperature zone scale and history; lifetime read/write and command ratio bars; full-drive-write blocks; link speed and power allocation scales; I/O read/write split, latency and average block size comparisons; per-volume capacity segments and usage rings.
+- Live read/write throughput chart (sampled every second) plus I/O totals, operation counts, average latency, errors, and retries since the drive was attached.
+- Partition layout and detailed per-volume attributes: exact file system, UUIDs, allocation block size, free space including purgeable data, maximum file size, case sensitivity, journaling, ownership, cloning/compression support, encryption and lock state, and APFS container.
 - Display S.M.A.R.T./NVMe temperature, power-on hours, power cycles, unsafe shutdowns, remaining life, spare capacity, media errors, and error-log entries.
-- Show lifetime data read/written, host command counts, and controller busy time when the device exposes them.
+- Show lifetime data read/written, host command counts, and controller busy time when the device exposes them, plus derived average daily writes, full-drive writes, and power-on years.
 - Overall health assessment (Good / Needs attention / At risk) based on S.M.A.R.T. status, media errors, remaining life, spare capacity, and temperature, with specific warnings.
 - Open mounted volumes in Finder, mount or unmount individual volumes, mount/unmount all volumes, and safely eject a physical drive.
 - Menu bar icon to open or mount volumes and safely eject one or all external drives without opening the main window (can be turned off in Settings).
@@ -61,7 +66,16 @@ Create the universal release archive and checksum:
 ## Project Structure
 
 ```text
-Sources/DiskThings.swift  Native SwiftUI application and disk service
+Sources/Models.swift          Data models, health assessment, and report generation
+Sources/DiskService.swift     diskutil invocation and parsing
+Sources/IORegistryProbe.swift IOKit hardware, link, and I/O counter probing
+Sources/DiskArbitrationProbe.swift Whole-disk facts without opening the raw device
+Sources/RawProperties.swift   Raw property flattening and sensitive-field detection
+Sources/Charts.swift          Dashboard chart components
+Sources/PropertiesView.swift  "All Properties" tab
+Sources/DriveStore.swift      App state, disk operations, and live throughput sampling
+Sources/Views.swift           SwiftUI interface and menu bar extra
+Sources/DiskThingsApp.swift   App entry point
 Resources/AppIcon.icns   macOS application icon
 Assets/AppIcon.png       1024px icon source
 Tools/generate_icon.py   Reproducible icon generator
@@ -73,7 +87,7 @@ package.sh               Release archive and SHA-256 generator
 
 ## Privacy and Safety
 
-DiskThings invokes `/usr/sbin/diskutil` directly without a shell. It does not upload drive information. Safe eject is the default removal action; forced unmounting is intentionally not exposed. Copied reports can contain volume names, mount paths, and device-tree paths; review them before posting publicly.
+DiskThings reads drive information through DiskArbitration, IOKit, and `/usr/sbin/diskutil` invoked directly without a shell; whole-disk details come from DiskArbitration so the raw device is normally not opened. It does not upload drive information. Safe eject is the default removal action; forced unmounting is intentionally not exposed. Serial numbers are left out of copied and exported reports unless enabled in Settings; reports can still contain volume names, mount paths, UUIDs, and device-tree paths, so review them before posting publicly.
 
 ## Contributing
 

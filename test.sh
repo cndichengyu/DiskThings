@@ -16,7 +16,9 @@ xcrun swiftc \
   -sdk "$SDK" \
   -framework SwiftUI \
   -framework AppKit \
-  "$ROOT/Sources/DiskThings.swift" \
+  -framework IOKit \
+  -framework DiskArbitration \
+  "$ROOT"/Sources/*.swift \
   "$ROOT/Tests/SMARTParserTests.swift" \
   -o "$BUILD_DIR/SMARTParserTests"
 
