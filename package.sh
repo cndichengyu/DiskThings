@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="${0:A:h}"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.2.0}"
 APP="$ROOT/build/DiskThings.app"
 DIST="$ROOT/dist"
 ARCHIVE="$DIST/DiskThings-v$VERSION-macos-universal.zip"

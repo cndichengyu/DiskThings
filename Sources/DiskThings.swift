@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct VolumeInfo: Identifiable, Hashable {
     let id: String
@@ -15,6 +16,9 @@ struct VolumeInfo: Identifiable, Hashable {
     let encrypted: Bool
 
     var isMounted: Bool { mountPoint != nil }
+    var usageRatio: Double {
+        capacity > 0 ? min(1, max(0, Double(used) / Double(capacity))) : 0
+    }
 }
 
 struct SMARTInfo: Hashable {
@@ -59,6 +63,90 @@ struct SMARTInfo: Hashable {
     }
 }
 
+enum HealthLevel: Int, Comparable, Hashable {
+    case good = 0
+    case unknown = 1
+    case warning = 2
+    case critical = 3
+
+    static func < (lhs: HealthLevel, rhs: HealthLevel) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    var title: String {
+        switch self {
+        case .good: return "良好"
+        case .unknown: return "未知"
+        case .warning: return "需要关注"
+        case .critical: return "存在风险"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .good: return .green
+        case .unknown: return .secondary
+        case .warning: return .orange
+        case .critical: return .red
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .good: return "checkmark.shield.fill"
+        case .unknown: return "shield.fill"
+        case .warning: return "exclamationmark.shield.fill"
+        case .critical: return "xmark.shield.fill"
+        }
+    }
+}
+
+struct HealthIssue: Hashable {
+    let level: HealthLevel
+    let message: String
+}
+
+struct HealthAssessment: Hashable {
+    let level: HealthLevel
+    let issues: [HealthIssue]
+
+    static func evaluate(smartStatus: String?, smart: SMARTInfo) -> HealthAssessment {
+        var issues: [HealthIssue] = []
+
+        if smartStatus == "Failing" {
+            issues.append(HealthIssue(level: .critical, message: "S.M.A.R.T. 报告硬盘异常，请尽快备份数据"))
+        }
+        if let errors = smart.mediaErrors, errors > 0 {
+            issues.append(HealthIssue(level: .critical, message: "检测到 \(errors) 个介质错误"))
+        }
+        if let life = smart.remainingLifePercent {
+            if life < 10 {
+                issues.append(HealthIssue(level: .critical, message: "剩余寿命仅 \(life)%，建议更换硬盘"))
+            } else if life < 20 {
+                issues.append(HealthIssue(level: .warning, message: "剩余寿命 \(life)%，建议规划更换"))
+            }
+        }
+        if let spare = smart.availableSpare, let threshold = smart.availableSpareThreshold, threshold > 0 {
+            if spare <= threshold {
+                issues.append(HealthIssue(level: .critical, message: "备用空间 \(spare)% 已低于阈值 \(threshold)%"))
+            } else if spare <= threshold + 10 {
+                issues.append(HealthIssue(level: .warning, message: "备用空间 \(spare)% 接近阈值 \(threshold)%"))
+            }
+        }
+        if let temperature = smart.temperatureCelsius {
+            if temperature >= 70 {
+                issues.append(HealthIssue(level: .critical, message: "温度 \(temperature) °C 过高，请立即改善散热"))
+            } else if temperature >= 60 {
+                issues.append(HealthIssue(level: .warning, message: "温度 \(temperature) °C 偏高，注意散热"))
+            }
+        }
+
+        if let worst = issues.map(\.level).max() {
+            return HealthAssessment(level: worst, issues: issues.sorted { $0.level > $1.level })
+        }
+        let level: HealthLevel = (smartStatus == "Verified" || smart.hasData) ? .good : .unknown
+        return HealthAssessment(level: level, issues: [])
+    }
+}
+
 struct DriveInfo: Identifiable, Hashable {
     let id: String
     let model: String
@@ -73,6 +161,7 @@ struct DriveInfo: Identifiable, Hashable {
     let blockSize: Int64
     let deviceTreePath: String
     let smart: SMARTInfo
+    let health: HealthAssessment
     let volumes: [VolumeInfo]
 
     var mountedVolumeCount: Int { volumes.filter(\.isMounted).count }
@@ -96,6 +185,7 @@ struct DriveInfo: Identifiable, Hashable {
             "介质类型: \(isSolidState ? "固态硬盘" : "机械硬盘/闪存设备")",
             "分区方案: \(partitionScheme)",
             "S.M.A.R.T.: \(smartStatus)",
+            "健康评估: \(health.level.title)",
             "逻辑块大小: \(blockSize > 0 ? "\(blockSize) 字节" : "未提供")",
             "写入权限: \(isWritable ? "可读写" : "只读")",
             "设备路径: \(deviceTreePath.isEmpty ? "未提供" : deviceTreePath)",
@@ -115,11 +205,73 @@ struct DriveInfo: Identifiable, Hashable {
             ""
         ]
 
+        if !health.issues.isEmpty {
+            lines.append("健康提示")
+            lines.append(contentsOf: health.issues.map { "- [\($0.level.title)] \($0.message)" })
+            lines.append("")
+        }
+
         lines.append("卷信息")
         for volume in volumes {
             lines.append("- \(volume.name) [\(volume.id)] \(volume.fileSystem), \(volume.isMounted ? volume.mountPoint ?? "已挂载" : "未挂载"), 已用 \(ByteCountFormatter.string(fromByteCount: volume.used, countStyle: .file))")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Machine-readable report. Byte and counter values are raw numbers so the output can be diffed or tracked over time.
+    var reportJSON: Data {
+        func optional<T>(_ value: T?) -> Any { value.map { $0 as Any } ?? NSNull() }
+        let report: [String: Any] = [
+            "generatedAt": ISO8601DateFormatter().string(from: Date()),
+            "device": [
+                "identifier": id,
+                "model": model,
+                "mediaName": mediaName,
+                "busProtocol": busProtocol,
+                "partitionScheme": partitionScheme,
+                "capacityBytes": capacity,
+                "usedBytes": used,
+                "solidState": isSolidState,
+                "writable": isWritable,
+                "ejectable": isEjectable,
+                "smartStatus": smartStatus,
+                "blockSize": blockSize,
+                "deviceTreePath": deviceTreePath
+            ],
+            "health": [
+                "level": health.level.title,
+                "issues": health.issues.map { ["level": $0.level.title, "message": $0.message] }
+            ],
+            "smart": [
+                "temperatureCelsius": optional(smart.temperatureCelsius),
+                "powerOnHours": optional(smart.powerOnHours),
+                "powerCycles": optional(smart.powerCycles),
+                "unsafeShutdowns": optional(smart.unsafeShutdowns),
+                "percentageUsed": optional(smart.percentageUsed),
+                "availableSpare": optional(smart.availableSpare),
+                "availableSpareThreshold": optional(smart.availableSpareThreshold),
+                "mediaErrors": optional(smart.mediaErrors),
+                "errorLogEntries": optional(smart.errorLogEntries),
+                "dataReadBytes": optional(smart.dataReadBytes),
+                "dataWrittenBytes": optional(smart.dataWrittenBytes),
+                "controllerBusyMinutes": optional(smart.controllerBusyMinutes),
+                "hostReadCommands": optional(smart.hostReadCommands),
+                "hostWriteCommands": optional(smart.hostWriteCommands)
+            ],
+            "volumes": volumes.map { volume -> [String: Any] in
+                [
+                    "identifier": volume.id,
+                    "name": volume.name,
+                    "fileSystem": volume.fileSystem,
+                    "mountPoint": optional(volume.mountPoint),
+                    "capacityBytes": volume.capacity,
+                    "usedBytes": volume.used,
+                    "availableBytes": volume.available,
+                    "encrypted": volume.encrypted
+                ]
+            }
+        ]
+        return (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])) ?? Data()
     }
 }
 
@@ -128,6 +280,13 @@ private extension DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    static let fileStampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter
     }()
 }
@@ -243,9 +402,22 @@ enum DiskService {
             return isWholeDiskID && !isVirtualContainer
         }
 
-        let drives: [DriveInfo] = diskEntries.compactMap { entry -> DriveInfo? in
+        // `diskutil info` is the slow part of a scan; query every drive concurrently so one
+        // sluggish USB bridge does not multiply the total refresh time.
+        let identifiers = diskEntries.map { string($0, "DeviceIdentifier") ?? "" }
+        var infos = [[String: Any]](repeating: [:], count: identifiers.count)
+        let infoLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: identifiers.count) { index in
+            guard !identifiers[index].isEmpty else { return }
+            let info = (try? plist(["info", "-plist", "/dev/\(identifiers[index])"])) ?? [:]
+            infoLock.lock()
+            infos[index] = info
+            infoLock.unlock()
+        }
+
+        let drives: [DriveInfo] = diskEntries.enumerated().compactMap { index, entry -> DriveInfo? in
             guard let identifier = string(entry, "DeviceIdentifier") else { return nil }
-            let info = (try? plist(["info", "-plist", "/dev/\(identifier)"])) ?? [:]
+            let info = infos[index]
             let rawPartitions = entry["Partitions"] as? [[String: Any]] ?? []
             let volumes = discoverVolumes(for: identifier, partitions: rawPartitions, allEntries: allEntries, writable: boolean(info, "WritableMedia"))
 
@@ -253,6 +425,8 @@ enum DiskService {
             let registryName = string(info, "IORegistryEntryName") ?? ""
             let model = registryName.isEmpty ? "\(mediaName) (\(identifier))" : registryName.replacingOccurrences(of: " Media", with: "")
             let smartDictionary = info["SMARTDeviceSpecificKeysMayVaryNotGuaranteed"] as? [String: Any] ?? [:]
+            let smart = parseSMART(smartDictionary)
+            let rawSMARTStatus = string(info, "SMARTStatus")
 
             return DriveInfo(
                 id: identifier,
@@ -264,10 +438,11 @@ enum DiskService {
                 isSolidState: boolean(info, "SolidState"),
                 isWritable: boolean(info, "WritableMedia"),
                 isEjectable: info.isEmpty || boolean(info, "Ejectable"),
-                smartStatus: smartName(string(info, "SMARTStatus")),
+                smartStatus: smartName(rawSMARTStatus),
                 blockSize: integer(info, "DeviceBlockSize") ?? 0,
                 deviceTreePath: string(info, "DeviceTreePath") ?? "",
-                smart: parseSMART(smartDictionary),
+                smart: smart,
+                health: HealthAssessment.evaluate(smartStatus: rawSMARTStatus, smart: smart),
                 volumes: volumes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             )
         }
@@ -293,7 +468,10 @@ enum DiskService {
 
             let apfsVolumes = container["APFSVolumes"] as? [[String: Any]] ?? []
             let capacity = integer(container, "Size") ?? 0
-            let totalUsed = apfsVolumes.reduce(Int64(0)) { $0 + (integer($1, "CapacityInUse") ?? 0) }
+            let totalUsed = apfsVolumes.reduce(Int64(0)) { partial, volume in
+                let (sum, overflow) = partial.addingReportingOverflow(integer(volume, "CapacityInUse") ?? 0)
+                return overflow ? Int64.max : sum
+            }
             let available = max(0, capacity - totalUsed)
             for volume in apfsVolumes {
                 guard let volumeID = string(volume, "DeviceIdentifier") else { continue }
@@ -444,6 +622,11 @@ enum DiskService {
 }
 
 final class DriveStore: ObservableObject {
+    enum ReportFormat {
+        case text
+        case json
+    }
+
     @Published var drives: [DriveInfo] = []
     @Published var selectedDriveID: String?
     @Published var isLoading = false
@@ -451,12 +634,23 @@ final class DriveStore: ObservableObject {
     @Published var statusMessage = "正在读取外置硬盘…"
     @Published var isError = false
     @Published var selectedDetailSection = "概览"
+    @Published var lastRefreshed: Date?
 
     private var observers: [NSObjectProtocol] = []
     private var refreshWorkItem: DispatchWorkItem?
+    private var needsRefreshAfterLoad = false
+    private var keepStatusOnNextRefresh = false
 
     var selectedDrive: DriveInfo? {
         drives.first { $0.id == selectedDriveID }
+    }
+
+    var mountedVolumeTotal: Int {
+        drives.reduce(0) { $0 + $1.mountedVolumeCount }
+    }
+
+    var worstHealth: HealthLevel? {
+        drives.map(\.health.level).max()
     }
 
     init() {
@@ -473,28 +667,40 @@ final class DriveStore: ObservableObject {
     }
 
     func refresh() {
-        guard !isLoading else { return }
+        // A mount/unmount notification can arrive while a scan is still running; remember it
+        // instead of dropping it, otherwise the list can show a stale state until the next event.
+        guard !isLoading else {
+            needsRefreshAfterLoad = true
+            return
+        }
         isLoading = true
+        needsRefreshAfterLoad = false
         if drives.isEmpty { statusMessage = "正在读取外置硬盘…" }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                let result = try DiskService.scanExternalDrives()
-                DispatchQueue.main.async {
-                    guard let self else { return }
+            let outcome = Result { try DiskService.scanExternalDrives() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isLoading = false
+                switch outcome {
+                case .success(let result):
                     self.drives = result
+                    self.lastRefreshed = Date()
                     if self.selectedDriveID == nil || !result.contains(where: { $0.id == self.selectedDriveID }) {
                         self.selectedDriveID = result.first?.id
                     }
-                    self.isLoading = false
-                    self.isError = false
-                    self.statusMessage = result.isEmpty ? "未检测到外置硬盘" : "已读取 \(result.count) 个外置硬盘"
+                    if self.keepStatusOnNextRefresh {
+                        self.keepStatusOnNextRefresh = false
+                    } else if self.operationDriveID == nil {
+                        self.isError = false
+                        self.statusMessage = result.isEmpty ? "未检测到外置硬盘" : "已读取 \(result.count) 个外置硬盘"
+                    }
+                case .failure(let error):
+                    self.isError = true
+                    self.statusMessage = error.localizedDescription
                 }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.isLoading = false
-                    self?.isError = true
-                    self?.statusMessage = error.localizedDescription
+                if self.needsRefreshAfterLoad {
+                    self.scheduleRefresh(delay: 0.2)
                 }
             }
         }
@@ -517,8 +723,49 @@ final class DriveStore: ObservableObject {
         statusMessage = "\(drive.model) 的完整报告已复制"
     }
 
+    func exportReport(for drive: DriveInfo, format: ReportFormat) {
+        let panel = NSSavePanel()
+        let stamp = DateFormatter.fileStampFormatter.string(from: Date())
+        let baseName = "DiskThings-\(drive.model)-\(stamp)"
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        switch format {
+        case .text:
+            panel.allowedContentTypes = [.plainText]
+            panel.nameFieldStringValue = baseName + ".txt"
+        case .json:
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = baseName + ".json"
+        }
+        panel.canCreateDirectories = true
+        panel.title = "导出磁盘报告"
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let data: Data
+        switch format {
+        case .text: data = Data(drive.reportText.utf8)
+        case .json: data = drive.reportJSON
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            isError = false
+            statusMessage = "报告已导出到 \(url.lastPathComponent)"
+        } catch {
+            isError = true
+            statusMessage = "导出失败: \(error.localizedDescription)"
+        }
+    }
+
     func mount(_ volume: VolumeInfo) {
         perform("正在挂载 \(volume.name)…", driveID: volume.id, arguments: ["mount", "/dev/\(volume.id)"])
+    }
+
+    func unmount(_ volume: VolumeInfo) {
+        perform("正在卸载 \(volume.name)…", driveID: volume.id, arguments: ["unmount", "/dev/\(volume.id)"])
+    }
+
+    func mountAll(_ drive: DriveInfo) {
+        perform("正在挂载 \(drive.model) 的所有卷…", driveID: drive.id, arguments: ["mountDisk", "/dev/\(drive.id)"])
     }
 
     func unmount(_ drive: DriveInfo) {
@@ -527,6 +774,40 @@ final class DriveStore: ObservableObject {
 
     func eject(_ drive: DriveInfo) {
         perform("正在安全推出 \(drive.model)…", driveID: drive.id, arguments: ["eject", "/dev/\(drive.id)"])
+    }
+
+    /// Ejects every ejectable external drive one after another and reports which ones refused.
+    func ejectAll() {
+        let targets = drives.filter(\.isEjectable)
+        guard operationDriveID == nil, !targets.isEmpty else { return }
+        operationDriveID = targets[0].id
+        statusMessage = "正在推出全部 \(targets.count) 个外置硬盘…"
+        isError = false
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failures: [String] = []
+            for drive in targets {
+                DispatchQueue.main.async { self?.operationDriveID = drive.id }
+                do {
+                    _ = try DiskService.runChecked(["eject", "/dev/\(drive.id)"])
+                } catch {
+                    failures.append("\(drive.model): \(error.localizedDescription)")
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.operationDriveID = nil
+                if failures.isEmpty {
+                    self.isError = false
+                    self.statusMessage = "已安全推出 \(targets.count) 个外置硬盘"
+                } else {
+                    self.isError = true
+                    self.statusMessage = "\(failures.count) 个硬盘未能推出 — " + failures.joined(separator: "；")
+                }
+                self.keepStatusOnNextRefresh = true
+                self.scheduleRefresh(delay: 0.35)
+            }
+        }
     }
 
     private func perform(_ message: String, driveID: String, arguments: [String]) {
@@ -541,6 +822,7 @@ final class DriveStore: ObservableObject {
                 DispatchQueue.main.async {
                     self?.operationDriveID = nil
                     self?.statusMessage = output.isEmpty ? "操作完成" : output
+                    self?.keepStatusOnNextRefresh = true
                     self?.scheduleRefresh(delay: 0.35)
                 }
             } catch {
@@ -548,6 +830,7 @@ final class DriveStore: ObservableObject {
                     self?.operationDriveID = nil
                     self?.isError = true
                     self?.statusMessage = error.localizedDescription
+                    self?.keepStatusOnNextRefresh = true
                     self?.scheduleRefresh(delay: 0.8)
                 }
             }
@@ -603,7 +886,7 @@ struct ContentView: View {
                     Text("DiskThings")
                         .font(.title2.weight(.bold))
                 }
-                Text(store.drives.isEmpty ? "外置存储设备" : "\(store.drives.count) 台设备 · \(store.drives.reduce(0) { $0 + $1.mountedVolumeCount }) 个卷已挂载")
+                Text(store.drives.isEmpty ? "外置存储设备" : "\(store.drives.count) 台设备 · \(store.mountedVolumeTotal) 个卷已挂载")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -667,6 +950,11 @@ struct DriveRow: View {
             Spacer(minLength: 4)
             if isBusy {
                 ProgressView().controlSize(.small)
+            } else if drive.health.level >= .warning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(drive.health.level.color)
+                    .help(drive.health.issues.first?.message ?? drive.health.level.title)
             } else {
                 Circle()
                     .fill(drive.mountedVolumeCount > 0 ? Color.green : Color.secondary.opacity(0.4))
@@ -742,14 +1030,18 @@ struct DriveDetailView: View {
             Spacer()
 
             HStack(spacing: 10) {
-                Button {
-                    store.copyReport(for: drive)
+                Menu {
+                    Button("复制报告") { store.copyReport(for: drive) }
+                    Divider()
+                    Button("导出为文本…") { store.exportReport(for: drive, format: .text) }
+                    Button("导出为 JSON…") { store.exportReport(for: drive, format: .json) }
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
                 .controlSize(.large)
-                .help("复制完整磁盘报告")
+                .fixedSize()
+                .help("复制或导出完整磁盘报告")
 
                 Button {
                     store.eject(drive)
@@ -785,16 +1077,8 @@ struct DriveDetailView: View {
                     .font(.headline.monospacedDigit())
             }
 
-            GeometryReader { proxy in
-                let ratio = drive.capacity > 0 ? min(1, max(0, Double(drive.used) / Double(drive.capacity))) : 0
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: .separatorColor).opacity(0.45))
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(ratio > 0.9 ? Color.orange : Color.accentColor)
-                        .frame(width: proxy.size.width * ratio)
-                }
-            }
-            .frame(height: 9)
+            UsageBar(ratio: drive.capacity > 0 ? min(1, max(0, Double(drive.used) / Double(drive.capacity))) : 0)
+                .frame(height: 9)
 
             HStack {
                 LegendDot(color: Color.accentColor, text: "已使用 \(ByteCountFormatter.string(fromByteCount: drive.used, countStyle: .file))")
@@ -844,8 +1128,12 @@ struct DriveDetailView: View {
                 Text("硬盘健康")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text(drive.smartStatus)
+                Text(drive.health.level.title)
                     .font(.title3.weight(.semibold))
+                Text(drive.health.issues.first?.message ?? "S.M.A.R.T. \(drive.smartStatus)")
+                    .font(.caption)
+                    .foregroundStyle(drive.health.issues.isEmpty ? Color.secondary : drive.health.level.color)
+                    .lineLimit(1)
             }
             Spacer()
             SummaryValue(label: "温度", value: drive.smart.temperatureCelsius.map { "\($0) C" } ?? "未提供")
@@ -871,9 +1159,9 @@ struct DriveDetailView: View {
                         .foregroundStyle(healthColor)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("S.M.A.R.T. \(drive.smartStatus)")
+                    Text("健康评估：\(drive.health.level.title)")
                         .font(.title3.weight(.semibold))
-                    Text(drive.smart.hasData ? "NVMe / S.M.A.R.T. 设备统计" : "该设备未向 macOS 提供详细健康统计")
+                    Text(drive.smart.hasData ? "S.M.A.R.T. \(drive.smartStatus) · NVMe / S.M.A.R.T. 设备统计" : "S.M.A.R.T. \(drive.smartStatus) · 该设备未向 macOS 提供详细健康统计")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -893,6 +1181,20 @@ struct DriveDetailView: View {
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
 
+            if !drive.health.issues.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(drive.health.issues, id: \.self) { issue in
+                        Label(issue.message, systemImage: issue.level == .critical ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(issue.level.color)
+                            .font(.callout)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(drive.health.level.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(drive.health.level.color.opacity(0.35), lineWidth: 1))
+            }
+
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)], spacing: 12) {
                 HealthMetricCard(icon: "clock.arrow.circlepath", label: "通电时间", value: powerOnText, detail: powerOnDetail, color: .blue)
                 HealthMetricCard(icon: "power", label: "通电次数", value: countText(drive.smart.powerCycles), detail: "累计电源循环", color: .green)
@@ -910,27 +1212,17 @@ struct DriveDetailView: View {
         }
     }
 
-    private var healthColor: Color {
-        if drive.smartStatus == "异常" || (drive.smart.mediaErrors ?? 0) > 0 { return .red }
-        if drive.smartStatus == "已验证" { return .green }
-        return .secondary
-    }
-
-    private var healthSymbol: String {
-        if drive.smartStatus == "异常" || (drive.smart.mediaErrors ?? 0) > 0 {
-            return "exclamationmark.shield.fill"
-        }
-        return drive.smartStatus == "已验证" ? "checkmark.shield.fill" : "shield.fill"
-    }
+    private var healthColor: Color { drive.health.level.color }
+    private var healthSymbol: String { drive.health.level.symbol }
 
     private var temperatureColor: Color {
         guard let value = drive.smart.temperatureCelsius else { return .secondary }
-        return value >= 60 ? .red : value >= 50 ? .orange : .green
+        return value >= 70 ? .red : value >= 60 ? .orange : value >= 50 ? .yellow : .green
     }
 
     private var temperatureDetail: String {
         guard let value = drive.smart.temperatureCelsius else { return "设备未提供" }
-        return value >= 60 ? "温度偏高" : value >= 50 ? "注意散热" : "温度正常"
+        return value >= 70 ? "温度过高" : value >= 60 ? "温度偏高" : value >= 50 ? "注意散热" : "温度正常"
     }
 
     private var lifeColor: Color {
@@ -985,6 +1277,14 @@ struct DriveDetailView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if drive.mountedVolumeCount < drive.volumes.count {
+                    Button {
+                        store.mountAll(drive)
+                    } label: {
+                        Label("挂载所有卷", systemImage: "externaldrive.badge.plus")
+                    }
+                    .disabled(isBusy)
+                }
                 if drive.mountedVolumeCount > 0 {
                     Button {
                         store.unmount(drive)
@@ -1047,22 +1347,35 @@ struct VolumeRow: View {
 
             Spacer()
 
-            VStack(alignment: .trailing, spacing: 3) {
+            VStack(alignment: .trailing, spacing: 4) {
                 Text(volume.fileSystem)
                     .font(.caption.weight(.medium))
-                Text("已用 \(ByteCountFormatter.string(fromByteCount: volume.used, countStyle: .file))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if volume.capacity > 0 {
+                    UsageBar(ratio: volume.usageRatio)
+                        .frame(width: 120, height: 5)
+                    Text("\(ByteCountFormatter.string(fromByteCount: volume.used, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: volume.capacity, countStyle: .file))")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("已用 \(ByteCountFormatter.string(fromByteCount: volume.used, countStyle: .file))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            .frame(width: 132, alignment: .trailing)
+            .frame(width: 150, alignment: .trailing)
 
             if volume.isMounted {
-                Button { store.open(volume) } label: { Image(systemName: "folder") }
+                Button { store.open(volume) } label: { Image(systemName: "folder").accessibilityLabel("在访达中打开") }
                     .buttonStyle(.borderless)
                     .help("在访达中打开")
                     .disabled(isBusy)
+                Button { store.unmount(volume) } label: { Image(systemName: "eject").accessibilityLabel("卸载此卷") }
+                    .buttonStyle(.borderless)
+                    .help("卸载此卷")
+                    .disabled(isBusy)
             } else {
-                Button { store.mount(volume) } label: { Image(systemName: "arrow.up.circle") }
+                Button { store.mount(volume) } label: { Image(systemName: "arrow.up.circle").accessibilityLabel("挂载卷") }
                     .buttonStyle(.borderless)
                     .help("挂载卷")
                     .disabled(isBusy)
@@ -1070,6 +1383,23 @@ struct VolumeRow: View {
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 66)
+    }
+}
+
+struct UsageBar: View {
+    let ratio: Double
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: .separatorColor).opacity(0.45))
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(ratio > 0.9 ? Color.orange : Color.accentColor)
+                    .frame(width: proxy.size.width * ratio)
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("已使用 \(Int((ratio * 100).rounded()))%")
     }
 }
 
@@ -1189,13 +1519,83 @@ struct EmptyDriveView: View {
     }
 }
 
+struct MenuBarContent: View {
+    @ObservedObject var store: DriveStore
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if store.drives.isEmpty {
+            Text(store.isLoading ? "正在读取外置硬盘…" : "未检测到外置硬盘")
+        } else {
+            ForEach(store.drives) { drive in
+                Menu(menuTitle(for: drive)) {
+                    ForEach(drive.volumes) { volume in
+                        if volume.isMounted {
+                            Button("打开 \(volume.name)") { store.open(volume) }
+                        } else {
+                            Button("挂载 \(volume.name)") { store.mount(volume) }
+                                .disabled(store.operationDriveID != nil)
+                        }
+                    }
+                    if !drive.volumes.isEmpty { Divider() }
+                    Button("复制报告") { store.copyReport(for: drive) }
+                    Button("安全推出") { store.eject(drive) }
+                        .disabled(store.operationDriveID != nil || !drive.isEjectable)
+                }
+            }
+            Divider()
+            Button("推出全部外置硬盘") { store.ejectAll() }
+                .disabled(store.operationDriveID != nil || !store.drives.contains(where: \.isEjectable))
+        }
+        Divider()
+        if store.isError || store.operationDriveID != nil {
+            Text(store.statusMessage)
+            Divider()
+        }
+        Button("刷新") { store.refresh() }
+            .keyboardShortcut("r")
+        Button("打开 DiskThings") {
+            openWindow(id: DiskThingsApp.mainWindowID)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        Divider()
+        Button("退出 DiskThings") { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+
+    private func menuTitle(for drive: DriveInfo) -> String {
+        let capacity = ByteCountFormatter.string(fromByteCount: drive.capacity, countStyle: .file)
+        let warning = drive.health.level >= .warning ? "⚠️ " : ""
+        return "\(warning)\(drive.model) · \(capacity) · \(drive.mountedVolumeCount)/\(drive.volumes.count) 卷"
+    }
+}
+
+struct SettingsView: View {
+    @AppStorage(DiskThingsApp.showMenuBarKey) private var showMenuBarExtra = true
+
+    var body: some View {
+        Form {
+            Toggle("在菜单栏显示 DiskThings", isOn: $showMenuBarExtra)
+            Text("菜单栏图标可快速打开、挂载卷，以及安全推出单个或全部外置硬盘。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+}
+
 #if !DISKTHINGS_TEST
 @main
 struct DiskThingsApp: App {
+    static let mainWindowID = "main"
+    static let showMenuBarKey = "showMenuBarExtra"
+
     @StateObject private var store = DriveStore()
+    @AppStorage(showMenuBarKey) private var showMenuBarExtra = true
 
     var body: some Scene {
-        WindowGroup {
+        Window("DiskThings", id: Self.mainWindowID) {
             ContentView(store: store)
         }
         .windowStyle(.titleBar)
@@ -1205,8 +1605,26 @@ struct DiskThingsApp: App {
             CommandGroup(after: .newItem) {
                 Button("刷新磁盘信息") { store.refresh() }
                     .keyboardShortcut("r", modifiers: .command)
+                Button("推出全部外置硬盘") { store.ejectAll() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(store.operationDriveID != nil || store.drives.isEmpty)
             }
         }
+
+        MenuBarExtra(isInserted: $showMenuBarExtra) {
+            MenuBarContent(store: store)
+        } label: {
+            Image(systemName: (store.worstHealth ?? .good) >= .warning ? "externaldrive.badge.exclamationmark" : "externaldrive")
+        }
+
+        Settings {
+            SettingsView()
+        }
     }
+}
+#else
+enum DiskThingsApp {
+    static let mainWindowID = "main"
+    static let showMenuBarKey = "showMenuBarExtra"
 }
 #endif

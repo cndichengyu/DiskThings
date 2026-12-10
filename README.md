@@ -12,9 +12,11 @@ DiskThings is a lightweight, native macOS utility for inspecting and managing ex
 - Show model, capacity, bus protocol, partition scheme, block size, mount path, and write access.
 - Display S.M.A.R.T./NVMe temperature, power-on hours, power cycles, unsafe shutdowns, remaining life, spare capacity, media errors, and error-log entries.
 - Show lifetime data read/written, host command counts, and controller busy time when the device exposes them.
-- Open mounted volumes in Finder, mount volumes, unmount all volumes, and safely eject a physical drive.
-- Copy a plain-text device and health report to the clipboard.
-- Time out stalled disk queries so one slow device cannot freeze the interface.
+- Overall health assessment (Good / Needs attention / At risk) based on S.M.A.R.T. status, media errors, remaining life, spare capacity, and temperature, with specific warnings.
+- Open mounted volumes in Finder, mount or unmount individual volumes, mount/unmount all volumes, and safely eject a physical drive.
+- Menu bar icon to open or mount volumes and safely eject one or all external drives without opening the main window (can be turned off in Settings).
+- Copy a report to the clipboard, or export it as plain text or JSON to keep a record of drive health over time.
+- Query drives in parallel and time out stalled disk queries so one slow device cannot freeze the interface.
 - Run locally with no analytics, account, or network dependency.
 
 ## Requirements
